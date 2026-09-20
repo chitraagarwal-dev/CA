@@ -345,7 +345,8 @@ def load_financials(tickers: list[str], universe_name: str = "Fortune 500 Tech C
     for i, ticker in enumerate(tickers):
         progress.progress((i + 1) / len(tickers), text=f"Fetching {ticker}…")
         try:
-            info = yf.Ticker(ticker).info
+            tk = yf.Ticker(ticker)
+            info = tk.info
             price = info.get("regularMarketPrice") or info.get("previousClose")
             fcf   = info.get("freeCashflow")
             mktcap = info.get("marketCap")
@@ -375,6 +376,15 @@ def load_financials(tickers: list[str], universe_name: str = "Fortune 500 Tech C
                 else None
             )
 
+            # 10-day EMA on the daily chart, and whether price is currently below it.
+            ema10 = None
+            vs_ema10 = None
+            daily = tk.history(period="3mo", interval="1d")
+            if not daily.empty and len(daily) >= 10:
+                ema10 = round(daily["Close"].ewm(span=10, adjust=False).mean().iloc[-1], 2)
+                last_close = daily["Close"].iloc[-1]
+                vs_ema10 = "Below" if last_close < ema10 else "Above"
+
             rows.append({
                 "Ticker":          ticker,
                 "Company":         info.get("shortName") or meta[0],
@@ -399,6 +409,8 @@ def load_financials(tickers: list[str], universe_name: str = "Fortune 500 Tech C
                 "Beta":            info.get("beta"),
                 "52W High":        info.get("fiftyTwoWeekHigh"),
                 "52W Low":         info.get("fiftyTwoWeekLow"),
+                "10 EMA":          ema10,
+                "vs 10 EMA":       vs_ema10,
                 "Revenue ($B)":    round(info.get("totalRevenue", 0) / 1e9, 2) if info.get("totalRevenue") else None,
                 "Analyst Rating":  rec_label,
                 "Analyst Score":   round(rec_mean, 2) if rec_mean is not None else None,
@@ -420,7 +432,7 @@ def load_financials(tickers: list[str], universe_name: str = "Fortune 500 Tech C
         "P/E", "Fwd P/E", "P/B", "ROE (%)", "P/B ÷ ROE", "PEG", "EV/EBITDA",
         "FCF Yield (%)", "Free Cash Flow ($B)", "Shares Outstanding",
         "Rev Growth (%)", "EPS Growth (%)", "Gross Margin (%)",
-        "Div Yield (%)", "Beta", "52W High", "52W Low", "Revenue ($B)",
+        "Div Yield (%)", "Beta", "52W High", "52W Low", "10 EMA", "vs 10 EMA", "Revenue ($B)",
         "Analyst Rating", "Analyst Score", "Analyst Count",
     ]
     for col in expected_cols:
@@ -638,7 +650,7 @@ display_cols = [
     "PEG", "EV/EBITDA", "Subsector Avg EV/EBITDA", "FCF Yield (%)",
     "DCF Value", "DCF Premium (%)",
     "Rev Growth (%)", "EPS Growth (%)", "Gross Margin (%)", "% from 52W High",
-    "Div Yield (%)", "Beta",
+    "Div Yield (%)", "Beta", "10 EMA", "vs 10 EMA",
     "Analyst Rating", "Analyst Score", "Analyst Count",
 ]
 display_cols = [c for c in display_cols if c in df.columns]
@@ -675,6 +687,14 @@ def color_analyst_rating(val):
         return "background-color: #f5c6cb; color: #721c24; font-weight: 600"  # darker red
     return ""
 
+def color_vs_ema(val):
+    """Color the 10 EMA status: red when price is below the EMA, green when above."""
+    if val == "Below":
+        return "background-color: #f8d7da; color: #721c24"
+    if val == "Above":
+        return "background-color: #d4edda; color: #155724"
+    return ""
+
 
 def highlight_row_vs_subsector(row):
     """Build a per-column style list highlighting valuation cells when they look favorable."""
@@ -703,10 +723,12 @@ styled = (
     .style
     .map(color_score, subset=["Value Score"])
     .map(color_analyst_rating, subset=[c for c in ["Analyst Rating"] if c in display_cols])
+    .map(color_vs_ema, subset=[c for c in ["vs 10 EMA"] if c in display_cols])
     .apply(highlight_row_vs_subsector, axis=1)
     .format(
         {
             "Price": "${:.2f}",
+            "10 EMA": "${:.2f}",
             "Market Cap ($B)": "${:.1f}B",
             "Value Score": "{:.3f}",
             "P/E": "{:.1f}",
@@ -734,7 +756,12 @@ styled = (
         na_rep="—",
     )
 )
-st.dataframe(styled, use_container_width=True, height=500)
+st.dataframe(
+    styled,
+    use_container_width=True,
+    height=500,
+    column_config={"Company": st.column_config.Column("Company", pinned=True)},
+)
 
 # ── Metric bar charts ──────────────────────────────────────────────────────────
 st.markdown("---")
