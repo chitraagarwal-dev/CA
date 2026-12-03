@@ -1,3 +1,5 @@
+import re
+
 import streamlit as st
 import yfinance as yf
 import numpy as np
@@ -5,6 +7,8 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from typing import Optional
+
+import edgar_data
 
 # Anthropic SDK is optional: only required if the user runs the Company Analysis section.
 try:
@@ -325,113 +329,75 @@ with st.sidebar:
         "Value Score", "DCF Value", "DCF Premium (%)", "P/E", "Subsector Avg P/E", "P/B", "Subsector Avg P/B",
         "ROE (%)", "P/B ÷ ROE", "PEG",
         "EV/EBITDA", "Subsector Avg EV/EBITDA", "FCF Yield (%)", "Rev Growth (%)", "EPS Growth (%)", "Market Cap ($B)",
-        "Analyst Score"
+        "Revenue ($B)",
     ]
     sort_by = st.selectbox("Order companies by", sort_by_options, index=0)
 
     refresh = st.button("🔄 Refresh data", use_container_width=True)
 
 # ── Data loading ───────────────────────────────────────────────────────────────
-@st.cache_data(show_spinner=False, ttl=3600)
-def load_financials(tickers: list[str], universe_name: str = "Fortune 500 Tech Companies") -> pd.DataFrame:
-    """Pulls live yfinance data for each ticker and shapes it for the dashboard.
+# Fundamentals (revenue, net income, cash flow, equity, ...) come from SEC EDGAR: the
+# latest annual 10-K figures via the XBRL frames API. EDGAR has no share prices, so the
+# price-based ratios use ONE batched Yahoo Finance download. Errors are raised inside the
+# cached helpers so a failed/empty result is never cached.
+_TEXT_COLS = ["Ticker", "Company", "Subsector", "Analyst Rating", "Fiscal Year End", "SEC Filings"]
 
-    `universe_name` selects which metadata dictionary to look up subsector / rank from;
-    it's included in the cache key so switching universes invalidates correctly.
+
+@st.cache_data(show_spinner=False, ttl=86400)
+def cached_edgar(tickers: tuple) -> dict:
+    bar = st.progress(0.0, text="Fetching filings from SEC EDGAR…")
+    try:
+        return edgar_data.load_fundamentals(
+            list(tickers), progress=lambda p, msg: bar.progress(min(max(p, 0.0), 1.0), text=msg)
+        )
+    finally:
+        bar.empty()
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def cached_prices(tickers: tuple) -> dict:
+    symbols = [t for t in tickers if re.fullmatch(r"[A-Z0-9.\-]+", t)]
+    prices = edgar_data.fetch_prices(symbols)
+    if not prices:
+        raise RuntimeError("Yahoo Finance returned no prices")
+    return prices
+
+
+def load_financials(tickers, universe_name: str = "Fortune 500 Tech Companies"):
+    """Builds the dashboard table from EDGAR fundamentals plus Yahoo prices.
+
+    Returns (DataFrame, status) where status records which source failed, if any.
     """
     meta_dict = UNIVERSES.get(universe_name, FORTUNE500_TECH)
-    rows = []
-    progress = st.progress(0, text="Fetching financial data…")
-    for i, ticker in enumerate(tickers):
-        progress.progress((i + 1) / len(tickers), text=f"Fetching {ticker}…")
-        try:
-            info = yf.Ticker(ticker).info
-            price = info.get("regularMarketPrice") or info.get("previousClose")
-            fcf   = info.get("freeCashflow")
-            mktcap = info.get("marketCap")
-            ebitda = info.get("ebitda")
-            ev     = info.get("enterpriseValue")
+    tickers = list(tickers)
+    status = {"edgar_error": None, "price_error": None}
+    fundamentals, prices = {}, {}
+    try:
+        fundamentals = cached_edgar(tuple(tickers))
+    except Exception as exc:
+        status["edgar_error"] = str(exc)
+    try:
+        prices = cached_prices(tuple(tickers))
+    except Exception as exc:
+        status["price_error"] = str(exc)
 
-            meta = meta_dict.get(ticker, (ticker, "Other", None))
-
-            shares = info.get("sharesOutstanding")
-
-            # ROE comes as a decimal (e.g. 0.27 → 27.0%)
-            roe_raw = info.get("returnOnEquity")
-            roe_pct = round(roe_raw * 100, 1) if roe_raw is not None else None
-
-            # P/B ÷ ROE: "price paid per $1 of annual return on equity" (lower = better).
-            # Uses ROE in decimal form so the ratio is in the same units as P/B itself.
-            pb_val = info.get("priceToBook")
-            pb_over_roe = round(pb_val / roe_raw, 2) if pb_val and roe_raw and roe_raw > 0 else None
-
-            # Analyst recommendations (yfinance fields)
-            rec_key  = info.get("recommendationKey")        # "strong_buy" | "buy" | "hold" | "sell" | "strong_sell" | "none"
-            rec_mean = info.get("recommendationMean")       # 1.0 (strong buy) → 5.0 (strong sell)
-            rec_n    = info.get("numberOfAnalystOpinions")
-            rec_label = (
-                rec_key.replace("_", " ").title()
-                if isinstance(rec_key, str) and rec_key not in (None, "", "none")
-                else None
-            )
-
-            rows.append({
-                "Ticker":          ticker,
-                "Company":         info.get("shortName") or meta[0],
-                "Subsector":       meta[1],
-                "F500 Rank":       meta[2],
-                "Price":           price,
-                "Market Cap ($B)": round(mktcap / 1e9, 2) if mktcap else None,
-                "P/E":             info.get("trailingPE"),
-                "Fwd P/E":         info.get("forwardPE"),
-                "P/B":             info.get("priceToBook"),
-                "ROE (%)":         roe_pct,
-                "P/B ÷ ROE":       pb_over_roe,
-                "PEG":             info.get("pegRatio"),
-                "EV/EBITDA":       round(ev / ebitda, 2) if ev and ebitda and ebitda > 0 else None,
-                "FCF Yield (%)":   round(fcf / mktcap * 100, 2) if fcf and mktcap else None,
-                "Free Cash Flow ($B)": round(fcf / 1e9, 2) if fcf else None,
-                "Shares Outstanding": shares,
-                "Rev Growth (%)":  round((info.get("revenueGrowth") or 0) * 100, 1),
-                "EPS Growth (%)":  round((info.get("earningsGrowth") or 0) * 100, 1),
-                "Gross Margin (%)":round((info.get("grossMargins") or 0) * 100, 1),
-                "Div Yield (%)":   round((info.get("dividendYield") or 0) * 100, 2),
-                "Beta":            info.get("beta"),
-                "52W High":        info.get("fiftyTwoWeekHigh"),
-                "52W Low":         info.get("fiftyTwoWeekLow"),
-                "Revenue ($B)":    round(info.get("totalRevenue", 0) / 1e9, 2) if info.get("totalRevenue") else None,
-                "Analyst Rating":  rec_label,
-                "Analyst Score":   round(rec_mean, 2) if rec_mean is not None else None,
-                "Analyst Count":   rec_n,
-            })
-        except Exception as exc:
-            rows.append({
-                "Ticker": ticker,
-                "Company": meta_dict.get(ticker, (ticker, "Other", None))[0],
-                "Subsector": meta_dict.get(ticker, ("", "Other", None))[1],
-                "F500 Rank": meta_dict.get(ticker, ("", "", None))[2],
-            })
-    progress.empty()
-    out = pd.DataFrame(rows)
-
-    # Guarantee the full schema even if every yfinance call failed (rate limit, network, etc.).
-    expected_cols = [
-        "Ticker", "Company", "Subsector", "F500 Rank", "Price", "Market Cap ($B)",
-        "P/E", "Fwd P/E", "P/B", "ROE (%)", "P/B ÷ ROE", "PEG", "EV/EBITDA",
-        "FCF Yield (%)", "Free Cash Flow ($B)", "Shares Outstanding",
-        "Rev Growth (%)", "EPS Growth (%)", "Gross Margin (%)",
-        "Div Yield (%)", "Beta", "52W High", "52W Low", "Revenue ($B)",
-        "Analyst Rating", "Analyst Score", "Analyst Count",
-    ]
-    for col in expected_cols:
-        if col not in out.columns:
-            out[col] = np.nan
-    return out
+    rows = edgar_data.build_rows(tickers, fundamentals, prices, meta_dict)
+    out = pd.DataFrame(rows, columns=edgar_data.OUTPUT_COLUMNS)
+    for col in out.columns:
+        if col not in _TEXT_COLS:
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+    return out, status
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
 def load_history(ticker: str, period: str = "1y") -> pd.DataFrame:
     return yf.Ticker(ticker).history(period=period, interval="1d")
+
+
+if refresh:
+    cached_edgar.clear()
+    cached_prices.clear()
+    load_history.clear()
 
 
 def pct_from_high(row) -> Optional[float]:
@@ -503,7 +469,8 @@ def calculate_dcf(fcf: Optional[float], shares: Optional[float], growth_rate_pct
 st.title(f"{universe_name}: Undervalued Company Dashboard")
 st.caption(
     "Scores each company using a weighted composite of P/E, P/B, PEG, EV/EBITDA, and FCF Yield. "
-    "Lower score = relatively more undervalued vs. peers. Data via Yahoo Finance · refreshes hourly."
+    "Lower score = relatively more undervalued vs. peers. Fundamentals from SEC EDGAR (latest annual filings, "
+    "cached 24h); share prices from Yahoo Finance (cached 1h)."
 )
 
 if not selected_tickers:
@@ -511,16 +478,24 @@ if not selected_tickers:
     st.stop()
 
 with st.spinner(f"Loading financial data for {universe_name}…"):
-    df_raw = load_financials(tuple(selected_tickers), universe_name=universe_name)
+    df_raw, data_status = load_financials(tuple(selected_tickers), universe_name=universe_name)
 
-# If Yahoo Finance returned nothing usable for any ticker (rate-limited, network failure, etc.),
-# warn loudly but still let the page render the structural columns so the app doesn't crash.
-if "P/E" in df_raw.columns and df_raw["P/E"].notna().sum() == 0 and df_raw["Price"].notna().sum() == 0:
+# Warn loudly if a source failed, but keep rendering whatever the other source provided.
+if data_status["edgar_error"]:
     st.error(
-        "Yahoo Finance returned no usable data for any selected ticker. "
-        "This is almost always a Yahoo rate-limit or network failure on the Streamlit Cloud IP. "
-        "Try clicking '🔄 Refresh data' in the sidebar in a minute, or reboot the app. "
-        "The Company Analysis / Company Background sections below will still work because they call yfinance per-ticker on demand."
+        f"SEC EDGAR data could not be loaded: {data_status['edgar_error']} "
+        "Click '🔄 Refresh data' in the sidebar to retry. Failed loads are not cached."
+    )
+elif df_raw["Revenue ($B)"].notna().sum() == 0:
+    st.error("EDGAR returned no data for the selected tickers.")
+elif df_raw["Revenue ($B)"].notna().sum() < len(df_raw):
+    missing = df_raw.loc[df_raw["Revenue ($B)"].isna(), "Ticker"].tolist()
+    st.caption(f"No EDGAR annual data found for: {', '.join(missing)} (not a US filer, or no matching ticker).")
+if data_status["price_error"]:
+    st.warning(
+        "Share prices from Yahoo Finance are unavailable right now, so price-based metrics "
+        "(P/E, P/B, EV/EBITDA, FCF yield, market cap, DCF premium) are blank. EDGAR figures "
+        "such as revenue, growth, ROE and free cash flow still show. Click '🔄 Refresh data' to retry."
     )
 
 weights = {"pe": w_pe, "pb": w_pb, "peg": w_peg, "ev": w_ev, "fcf": w_fcf}
@@ -571,6 +546,7 @@ sort_ascending = {
     "Rev Growth (%)": False,
     "EPS Growth (%)": False,
     "Market Cap ($B)": False,
+    "Revenue ($B)": False,
     "Analyst Score": True,    # 1 = strong buy → ascending puts strongest buys first
 }
 
@@ -610,7 +586,7 @@ for col, (_, row) in zip(cols, top5.iterrows()):
 st.markdown("---")
 st.subheader("Value Score vs. Revenue Growth")
 
-scatter_df = df.dropna(subset=["Value Score", "Rev Growth (%)"])
+scatter_df = df.dropna(subset=["Value Score", "Rev Growth (%)", "Market Cap ($B)"])
 if not scatter_df.empty:
     fig_scatter = px.scatter(
         scatter_df,
@@ -633,13 +609,12 @@ st.subheader("Full Valuation Rankings")
 display_cols = [
     "F500 Rank", "Ticker", "Company", "Subsector",
     "Price", "Market Cap ($B)", "Value Score",
-    "P/E", "Subsector Avg P/E", "Fwd P/E", "P/B", "Subsector Avg P/B",
+    "P/E", "Subsector Avg P/E", "P/B", "Subsector Avg P/B",
     "ROE (%)", "P/B ÷ ROE",
     "PEG", "EV/EBITDA", "Subsector Avg EV/EBITDA", "FCF Yield (%)",
     "DCF Value", "DCF Premium (%)",
-    "Rev Growth (%)", "EPS Growth (%)", "Gross Margin (%)", "% from 52W High",
-    "Div Yield (%)", "Beta",
-    "Analyst Rating", "Analyst Score", "Analyst Count",
+    "Revenue ($B)", "Rev Growth (%)", "EPS Growth (%)", "Gross Margin (%)", "% from 52W High",
+    "Div Yield (%)", "Fiscal Year End",
 ]
 display_cols = [c for c in display_cols if c in df.columns]
 
@@ -781,7 +756,11 @@ if selected:
     c4.metric("Rev Growth",  f"{row['Rev Growth (%)']:.1f}%" if pd.notna(row.get("Rev Growth (%)")) else "N/A")
     c5.metric("EPS Growth",  f"{row['EPS Growth (%)']:.1f}%" if pd.notna(row.get("EPS Growth (%)")) else "N/A")
 
-    hist = load_history(selected)
+    try:
+        hist = load_history(selected)
+    except Exception:
+        # Yahoo can rate-limit or block this call; don't take the whole page down with it.
+        hist = pd.DataFrame()
     if not hist.empty:
         left, right = st.columns(2)
         with left:
@@ -1245,6 +1224,7 @@ if run_background and background_ticker:
 # ── Footer ─────────────────────────────────────────────────────────────────────
 st.markdown("---")
 st.caption(
-    "Data sourced from Yahoo Finance via yfinance. Not investment advice. "
+    "Fundamentals from SEC EDGAR (XBRL frames API, latest annual filings); prices from Yahoo Finance via yfinance. "
+    "Price-based ratios pair the latest fiscal-year figures with the current price. Not investment advice. "
     f"Universe: {len(df)} companies · Last loaded: refreshes hourly."
 )
